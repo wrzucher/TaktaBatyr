@@ -273,12 +273,11 @@ await using var ai = desk.Attach(new AiConsultant(model), "ai");
 // Человек — сам по себе, рядом с ИИ: для него это подсказки
 await using var human = desk.Sit<Consultant, ConsultantStep>("operator");
 
-// Авторы карточек
+// Авторы карточек. Пока оба не сказали — стол не готов, ИИ молчит
 await using var chat = desk.Connect<Chat, Conversation>();
 await using var books = desk.Connect<Books, StageInstruction>();
 
 // Ход
-books.MarkUpdating();
 chat.Set(new Conversation("Сколько стоит авто?"));
 books.Set(new StageInstruction("Назови вилку цен."));
 
@@ -332,5 +331,7 @@ await foreach (var e in desk.EventsAsync(ct))
   поверхностью API. `SeatId` вместо строки — когда имена станут мешать.
 - Медленный подписчик копит события без границ.
 - Подписка `EventsAsync` начинается при вызове: не перечисленный результат копит события.
-- Поверхность публичного API в ControlBatyr — чтобы документация API генерировалась.
+- Поверхность публичного API в ControlBatyr — чтобы документация API генерировалась. Решение владельца
+  2026-12-13: комментарии и документация по-русски, код по-английски; подключать позже, как в FocusBatyr
+  (профиль `library`, `[Requirement<T>]` на тестах, проверка свежести сборкой).
 - Как публиковать решения в чат необратимо — забота доставщика, снаружи.
