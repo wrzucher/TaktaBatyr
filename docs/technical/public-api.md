@@ -10,7 +10,7 @@
 
 ```mermaid
 classDiagram
-    direction LR
+    direction TB
 
     class IRole
     <<interface>> IRole
