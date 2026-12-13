@@ -1,125 +1,106 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 
 namespace TaktaBatyr;
 
-public sealed class LiveDesk<TRole> : IAsyncDisposable
+/// <summary>Живой стол одной роли.</summary>
+/// <remarks>
+/// Все изменения применяет один читатель очереди, без блокировок. Стол изменился и ни одна карточка
+/// не обновляется — <see cref="DeskReady{TRole}"/>. Стол готов, никто не думает и реактивные места
+/// ответили — <see cref="DeskQuiet{TRole}"/>: ход кончился.
+/// </remarks>
+public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
     where TRole : IRole
 {
     private readonly TimeProvider _clock;
-    private readonly Channel<DeskCommand> _commands = Channel.CreateUnbounded<DeskCommand>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
-    private readonly List<Channel<DeskEvent<TRole>>> _subscribers = [];
-    private readonly List<CardSlot> _cards = [];
-    private readonly List<QuietWaiter> _quietWaiters = [];
-    private readonly List<ActiveSubscriber> _attachedDeciders = [];
+
+    private readonly Channel<Command> _commands = Channel.CreateUnbounded<Command>(
+        new UnboundedChannelOptions { SingleReader = true });
+
+    // Кто автор какой карточки и какие места заняты — проверяется сразу, у вызывающего.
+    private readonly ConcurrentDictionary<CardSlot, Type> _authors = new();
+
+    private readonly ConcurrentDictionary<string, SeatMode> _seatNames = new(StringComparer.Ordinal);
+
     private readonly Task _worker;
+
+    // Дальше — только читатель очереди.
+    private readonly List<Card> _cards = [];
+
+    private readonly Dictionary<string, SeatState> _seats = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<Guid, OpenThinking> _thinkings = [];
+
+    private readonly List<Channel<DeskEvent<TRole>>> _subscribers = [];
+
+    private readonly List<TaskCompletionSource> _quietWaiters = [];
+
+    private bool _quiet = true;
+
+    private long _quietVersion;
+
     private volatile Desk<TRole> _current = new(0, []);
-    private long _version;
+
     private int _disposed;
 
+    /// <summary>Создать пустой стол.</summary>
     public LiveDesk(TimeProvider? clock = null)
     {
         _clock = clock ?? TimeProvider.System;
-        _worker = Task.Run(ProcessCommandsAsync);
+        _worker = Task.Run(ProcessAsync);
     }
 
+    /// <summary>Стол сейчас.</summary>
     public Desk<TRole> Current => _current;
 
-    public void Put<TAuthor, T>(T? value, string key = "")
+    private DateTimeOffset Now => _clock.GetUtcNow();
+
+    /// <summary>Подключить автора карточки. Карточка сразу на столе, пустая.</summary>
+    /// <exception cref="InvalidOperationException">
+    /// У карточки с этим типом и ключом уже есть автор.
+    /// </exception>
+    public CardHandle<T> Connect<TAuthor, T>(string key = "")
         where TAuthor : IRole
         where T : class
     {
         ArgumentNullException.ThrowIfNull(key);
-        Enqueue(new PutCardCommand(typeof(T), key, typeof(TAuthor), CardState.Fresh, null, prev =>
-            new Card<T>(key, typeof(TAuthor), prev + 1, CardState.Fresh, value),
-            (at, card, desk) => new CardPut<TRole, T>(at, (Card<T>)card, desk)));
-    }
+        ThrowIfDisposed();
 
-    public void MarkUpdating<TAuthor, T>(string key = "")
-        where TAuthor : IRole
-        where T : class
-    {
-        ArgumentNullException.ThrowIfNull(key);
-        Enqueue(new PutCardCommand(typeof(T), key, typeof(TAuthor), CardState.Updating, null, prev =>
-            new Card<T>(key, typeof(TAuthor), prev + 1, CardState.Updating, FindExistingValue<T>(key)),
-            (at, card, desk) => new CardPut<TRole, T>(at, (Card<T>)card, desk)));
-    }
-
-    public void MarkStale<TAuthor, T>(string because, string key = "")
-        where TAuthor : IRole
-        where T : class
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(because);
-        ArgumentNullException.ThrowIfNull(key);
-        Enqueue(new PutCardCommand(typeof(T), key, typeof(TAuthor), CardState.Stale, because, prev =>
-            new Card<T>(key, typeof(TAuthor), prev + 1, CardState.Stale, FindExistingValue<T>(key), because),
-            (at, card, desk) => new CardPut<TRole, T>(at, (Card<T>)card, desk)));
-    }
-
-    public void Remove<T>(string key = "")
-        where T : class
-    {
-        ArgumentNullException.ThrowIfNull(key);
-        Enqueue(new RemoveCardCommand(typeof(T), key));
-    }
-
-    internal IAsyncDisposable AttachCore<TDecision>(
-        Func<Guid, Desk<TRole>, CancellationToken, IAsyncEnumerable<TDecision>> decide)
-        where TDecision : class
-    {
-        var runner = new AttachedExecutor<TDecision>(this, decide, _clock);
-        Enqueue(new AttachDeciderCommand(runner));
-        return runner;
-    }
-
-    internal ManualSubscriber<TDecision> AttachManualCore<TDecision>()
-        where TDecision : class
-    {
-        var seat = new ManualSubscriber<TDecision>(this, _clock);
-        Enqueue(new AttachDeciderCommand(seat));
-        return seat;
-    }
-
-    internal async Task<IReadOnlyList<Decision<TRole, TDecision>>> DecideOnceCoreAsync<TDecision>(
-        Func<Guid, Desk<TRole>, CancellationToken, IAsyncEnumerable<TDecision>> decide,
-        CancellationToken ct = default)
-        where TDecision : class
-    {
-        var tcs = new TaskCompletionSource<IReadOnlyList<Decision<TRole, TDecision>>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var once = new OneShotDecider<TDecision>(this, decide, _clock, tcs, ct);
-        Enqueue(new AttachDeciderCommand(once));
-        await using (ct.Register(() => once.CancelExternal()))
+        if (!_authors.TryAdd(new CardSlot(typeof(T), key), typeof(TAuthor)))
         {
-            return await tcs.Task;
+            throw new InvalidOperationException($"Card {typeof(T).Name} '{key}' already has an author.");
         }
+
+        var handle = new CardHandle<T>(this, typeof(TAuthor), key);
+
+        // Подключился — участвуешь: пустая карточка видна сразу
+        handle.Set(null);
+
+        return handle;
     }
 
+    /// <summary>Дождаться конца хода.</summary>
     public Task QuietAsync(CancellationToken ct = default)
     {
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Enqueue(new WaitQuietCommand(tcs, ct));
-        return tcs.Task;
+        var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Enqueue(new WaitQuietCommand(waiter));
+
+        return waiter.Task.WaitAsync(ct);
     }
 
-    public async IAsyncEnumerable<DeskEvent<TRole>> EventsAsync([EnumeratorCancellation] CancellationToken ct = default)
+    /// <summary>События стола с момента вызова.</summary>
+    /// <remarks>Подписка — сразу при вызове: перечислите результат, иначе события копятся.</remarks>
+    public IAsyncEnumerable<DeskEvent<TRole>> EventsAsync(CancellationToken ct = default)
     {
         var channel = Channel.CreateUnbounded<DeskEvent<TRole>>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-        Enqueue(new SubscribeEventsCommand(channel));
-        try
-        {
-            await foreach (var item in channel.Reader.ReadAllAsync(ct))
-            {
-                yield return item;
-            }
-        }
-        finally
-        {
-            Enqueue(new UnsubscribeEventsCommand(channel));
-        }
+        Enqueue(new SubscribeCommand(channel));
+
+        return ReadEventsAsync(channel, ct);
     }
 
+    /// <summary>Закрыть стол.</summary>
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -131,157 +112,418 @@ public sealed class LiveDesk<TRole> : IAsyncDisposable
         await _worker;
     }
 
-    internal void PublishFromRunner(DeskEvent<TRole> deskEvent, ActiveSubscriber? finishedSubscriber = null)
+    void ICardTable.Put(Type valueType, string key, Func<Card?, Card> next)
     {
-        _commands.Writer.TryWrite(new RunnerProgressCommand(deskEvent, finishedSubscriber));
+        Enqueue(new PutCardCommand(valueType, key, next));
     }
 
-    internal void DetachSubscriber(ActiveSubscriber subscriber)
+    void ICardTable.Remove(Type valueType, string key)
     {
-        _commands.Writer.TryWrite(new DetachDeciderCommand(subscriber));
+        // Сначала снять карточку, потом освободить авторство: новый автор встанет в очередь после
+        TryEnqueue(new RemoveCardCommand(valueType, key));
+        _authors.TryRemove(new CardSlot(valueType, key), out _);
     }
 
-    private T? FindExistingValue<T>(string key)
-        where T : class
+    internal void ReserveSeat(string name, SeatMode mode)
     {
-        foreach (var slot in _cards)
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ThrowIfDisposed();
+
+        if (!_seatNames.TryAdd(name, mode))
         {
-            if (slot.Card is Card<T> typed && string.Equals(slot.Key, key, StringComparison.Ordinal))
-            {
-                return typed.Value;
-            }
+            throw new InvalidOperationException($"Seat '{name}' is already taken.");
         }
 
-        return null;
+        Enqueue(new TakeSeatCommand(name, mode));
     }
 
-    private void Enqueue(DeskCommand command)
+    internal void LeaveSeat(string name)
+    {
+        TryEnqueue(new LeaveSeatCommand(name));
+        _seatNames.TryRemove(name, out _);
+    }
+
+    internal Task<Desk<TRole>?> StartThinkingAsync(
+        string seat,
+        Guid id,
+        CancellationTokenSource superseded,
+        long? onlyAtVersion)
+    {
+        var basis = new TaskCompletionSource<Desk<TRole>?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        Enqueue(new StartThinkingCommand(seat, id, superseded, onlyAtVersion, basis));
+
+        return basis.Task;
+    }
+
+    internal void PublishDecision(Guid thinking, Func<long, DateTimeOffset, DeskEvent<TRole>> decided)
+    {
+        Enqueue(new PublishDecisionCommand(thinking, decided));
+    }
+
+    internal void CompleteThinking(Guid thinking, int emitted)
+    {
+        TryEnqueue(new CompleteThinkingCommand(thinking, emitted));
+    }
+
+    internal void AbandonThinking(Guid thinking)
+    {
+        TryEnqueue(new AbandonThinkingCommand(thinking));
+    }
+
+    internal void FailThinking(Guid thinking, Exception error)
+    {
+        TryEnqueue(new FailThinkingCommand(thinking, error));
+    }
+
+    private async IAsyncEnumerable<DeskEvent<TRole>> ReadEventsAsync(
+        Channel<DeskEvent<TRole>> channel,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var deskEvent in channel.Reader.ReadAllAsync(ct))
+            {
+                yield return deskEvent;
+            }
+        }
+        finally
+        {
+            TryEnqueue(new UnsubscribeCommand(channel));
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+    }
+
+    private void Enqueue(Command command)
     {
         if (!_commands.Writer.TryWrite(command))
         {
-            throw new ObjectDisposedException(nameof(LiveDesk<TRole>));
+            throw new ObjectDisposedException(GetType().Name);
         }
     }
 
-    private async Task ProcessCommandsAsync()
+    private void TryEnqueue(Command command)
+    {
+        // Стол закрыт — уходить и заканчивать уже некуда
+        _commands.Writer.TryWrite(command);
+    }
+
+    // ─────────────────────────────────────────
+    // Читатель очереди
+    // ─────────────────────────────────────────
+
+    private async Task ProcessAsync()
     {
         await foreach (var command in _commands.Reader.ReadAllAsync())
         {
-            switch (command)
-            {
-                case PutCardCommand put:
-                    ApplyPutCard(put);
-                    break;
-                case RemoveCardCommand remove:
-                    ApplyRemoveCard(remove);
-                    break;
-                case AttachDeciderCommand attach:
-                    _attachedDeciders.Add(attach.Subscriber);
-                    if (_current.Version > 0 && _current.IsReady)
-                    {
-                        attach.Subscriber.OnDeskChanged(_current, triggeredByChange: true);
-                    }
-
-                    TryCompleteQuietWaiters();
-                    break;
-                case DetachDeciderCommand detach:
-                    if (_attachedDeciders.Remove(detach.Subscriber))
-                    {
-                        detach.Subscriber.Stop(_current.Version);
-                    }
-
-                    TryCompleteQuietWaiters();
-                    break;
-                case RunnerProgressCommand progress:
-                    Broadcast(progress.Event);
-                    if (progress.FinishedSubscriber is { } oneShot && oneShot.RemoveWhenFinished)
-                    {
-                        _attachedDeciders.Remove(oneShot);
-                    }
-
-                    TryCompleteQuietWaiters();
-                    break;
-                case WaitQuietCommand wait:
-                    var waiter = new QuietWaiter(wait.Completion, wait.CancellationToken);
-                    _quietWaiters.Add(waiter);
-                    TryCompleteQuietWaiters();
-                    break;
-                case SubscribeEventsCommand subscribe:
-                    _subscribers.Add(subscribe.Channel);
-                    break;
-                case UnsubscribeEventsCommand unsubscribe:
-                    _subscribers.Remove(unsubscribe.Channel);
-                    unsubscribe.Channel.Writer.TryComplete();
-                    break;
-            }
+            Apply(command);
+            UpdateQuiet();
         }
 
-        foreach (var decider in _attachedDeciders)
-        {
-            decider.Stop(_current.Version);
-        }
-
-        _attachedDeciders.Clear();
-        foreach (var sub in _subscribers)
-        {
-            sub.Writer.TryComplete();
-        }
-
-        _subscribers.Clear();
-        foreach (var waiter in _quietWaiters)
-        {
-            waiter.Completion.TrySetCanceled();
-        }
-
-        _quietWaiters.Clear();
+        Shutdown();
     }
 
-    private void ApplyPutCard(PutCardCommand put)
+    private void Apply(Command command)
     {
-        var index = _cards.FindIndex(slot => slot.ValueType == put.ValueType && string.Equals(slot.Key, put.Key, StringComparison.Ordinal));
-        var prevVersion = index >= 0 ? _cards[index].Card.Version : 0;
-        var nextCard = put.Factory(prevVersion);
+        switch (command)
+        {
+            case PutCardCommand put:
+                ApplyPut(put);
+                break;
+
+            case RemoveCardCommand remove:
+                ApplyRemove(remove);
+                break;
+
+            case TakeSeatCommand take:
+                ApplyTakeSeat(take);
+                break;
+
+            case LeaveSeatCommand leave:
+                ApplyLeaveSeat(leave);
+                break;
+
+            case StartThinkingCommand start:
+                ApplyStartThinking(start);
+                break;
+
+            case PublishDecisionCommand publish:
+                ApplyPublishDecision(publish);
+                break;
+
+            case CompleteThinkingCommand complete:
+                ApplyCompleteThinking(complete);
+                break;
+
+            case AbandonThinkingCommand abandon:
+                ApplyAbandonThinking(abandon);
+                break;
+
+            case FailThinkingCommand fail:
+                ApplyFailThinking(fail);
+                break;
+
+            case WaitQuietCommand wait:
+                _quietWaiters.Add(wait.Waiter);
+                break;
+
+            case SubscribeCommand subscribe:
+                _subscribers.Add(subscribe.Channel);
+                break;
+
+            case UnsubscribeCommand unsubscribe:
+                _subscribers.Remove(unsubscribe.Channel);
+                unsubscribe.Channel.Writer.TryComplete();
+                break;
+        }
+    }
+
+    private void ApplyPut(PutCardCommand put)
+    {
+        var index = IndexOf(put.ValueType, put.Key);
+        var previous = index >= 0 ? _cards[index] : null;
+        var card = put.Next(previous);
+
         if (index >= 0)
         {
-            _cards[index] = new CardSlot(put.ValueType, put.Key, nextCard);
+            _cards[index] = card;
         }
         else
         {
-            _cards.Add(new CardSlot(put.ValueType, put.Key, nextCard));
+            _cards.Add(card);
         }
 
-        _version++;
-        _current = new Desk<TRole>(_version, _cards.Select(slot => slot.Card).ToArray());
-        Broadcast(put.EventFactory(_clock.GetUtcNow(), nextCard, _current));
-        NotifyDeskChanged();
-        TryCompleteQuietWaiters();
+        var desk = ChangeDesk();
+        Publish(new CardChanged<TRole>(desk.Version, Now, card, desk));
+        AfterDeskChanged(desk);
     }
 
-    private void ApplyRemoveCard(RemoveCardCommand remove)
+    private void ApplyRemove(RemoveCardCommand remove)
     {
-        var index = _cards.FindIndex(slot => slot.ValueType == remove.ValueType && string.Equals(slot.Key, remove.Key, StringComparison.Ordinal));
+        var index = IndexOf(remove.ValueType, remove.Key);
         if (index < 0)
         {
             return;
         }
 
+        var card = _cards[index];
         _cards.RemoveAt(index);
-        _version++;
-        _current = new Desk<TRole>(_version, _cards.Select(slot => slot.Card).ToArray());
-        Broadcast(new CardRemoved<TRole>(_clock.GetUtcNow(), remove.ValueType, remove.Key, _current));
-        NotifyDeskChanged();
-        TryCompleteQuietWaiters();
+
+        var desk = ChangeDesk();
+        Publish(new CardRemoved<TRole>(desk.Version, Now, card.Author, card.ValueType, card.Key, desk));
+        AfterDeskChanged(desk);
     }
 
-    private void NotifyDeskChanged()
+    private Desk<TRole> ChangeDesk()
     {
-        foreach (var decider in _attachedDeciders)
+        var desk = new Desk<TRole>(_current.Version + 1, _cards.ToArray());
+        _current = desk;
+
+        return desk;
+    }
+
+    private void AfterDeskChanged(Desk<TRole> desk)
+    {
+        // Стол изменился под размышлениями — сигнал, а не отмена
+        foreach (var thinking in _thinkings.Values)
         {
-            decider.OnDeskChanged(_current, triggeredByChange: true);
+            if (thinking.Superseded)
+            {
+                continue;
+            }
+
+            thinking.Superseded = true;
+            Publish(new ThinkingSuperseded<TRole>(desk.Version, Now, thinking.Seat.Name, thinking.Id));
+            _ = thinking.Signal.CancelAsync();
+        }
+
+        if (!desk.IsReady)
+        {
+            return;
+        }
+
+        // Реактивные места должны ответить на этот стол
+        foreach (var seat in _seats.Values)
+        {
+            if (seat.Mode == SeatMode.Reactive)
+            {
+                seat.OwesAnswer = true;
+            }
+        }
+
+        Publish(new DeskReady<TRole>(desk.Version, Now, desk));
+    }
+
+    private void ApplyTakeSeat(TakeSeatCommand take)
+    {
+        var desk = _current;
+        var seat = new SeatState(take.Name, take.Mode);
+
+        // Сел за готовый стол — отвечает и на него
+        seat.OwesAnswer = take.Mode == SeatMode.Reactive && desk.Version > 0 && desk.IsReady;
+
+        _seats.Add(seat.Name, seat);
+        Publish(new SeatTaken<TRole>(desk.Version, Now, seat.Name, seat.Mode, desk));
+    }
+
+    private void ApplyLeaveSeat(LeaveSeatCommand leave)
+    {
+        if (!_seats.Remove(leave.Name))
+        {
+            return;
+        }
+
+        var version = _current.Version;
+        var abandoned = _thinkings.Values
+            .Where(thinking => thinking.Seat.Name == leave.Name)
+            .ToArray();
+
+        foreach (var thinking in abandoned)
+        {
+            _thinkings.Remove(thinking.Id);
+            Publish(new ThinkingAbandoned<TRole>(version, Now, leave.Name, thinking.Id));
+        }
+
+        Publish(new SeatLeft<TRole>(version, Now, leave.Name));
+    }
+
+    private void ApplyStartThinking(StartThinkingCommand start)
+    {
+        if (!_seats.TryGetValue(start.Seat, out var seat))
+        {
+            start.Basis.TrySetException(new InvalidOperationException($"Seat '{start.Seat}' has left."));
+            return;
+        }
+
+        var desk = _current;
+
+        // Стол уже другой — думать не на чем: о новом готовом столе придёт свой DeskReady
+        if (start.OnlyAtVersion is { } version && version != desk.Version)
+        {
+            start.Basis.TrySetResult(null);
+            return;
+        }
+
+        // Размышление всегда на текущем столе — значит, это ответ на него
+        seat.OwesAnswer = false;
+        _thinkings.Add(start.Id, new OpenThinking(start.Id, seat, start.Signal));
+
+        Publish(new ThinkingStarted<TRole>(desk.Version, Now, seat.Name, start.Id, desk));
+        start.Basis.TrySetResult(desk);
+    }
+
+    private void ApplyPublishDecision(PublishDecisionCommand publish)
+    {
+        // Размышление брошено, место ушло — решение не публикуем
+        if (_thinkings.ContainsKey(publish.Thinking))
+        {
+            Publish(publish.Decided(_current.Version, Now));
         }
     }
 
-    private void Broadcast(DeskEvent<TRole> deskEvent)
+    private void ApplyCompleteThinking(CompleteThinkingCommand complete)
+    {
+        if (_thinkings.Remove(complete.Thinking, out var thinking))
+        {
+            Publish(new ThinkingCompleted<TRole>(
+                _current.Version,
+                Now,
+                thinking.Seat.Name,
+                thinking.Id,
+                complete.Emitted));
+        }
+    }
+
+    private void ApplyAbandonThinking(AbandonThinkingCommand abandon)
+    {
+        if (_thinkings.Remove(abandon.Thinking, out var thinking))
+        {
+            Publish(new ThinkingAbandoned<TRole>(
+                _current.Version,
+                Now,
+                thinking.Seat.Name,
+                thinking.Id));
+        }
+    }
+
+    private void ApplyFailThinking(FailThinkingCommand fail)
+    {
+        if (_thinkings.Remove(fail.Thinking, out var thinking))
+        {
+            Publish(new ThinkingFailed<TRole>(
+                _current.Version,
+                Now,
+                thinking.Seat.Name,
+                thinking.Id,
+                fail.Error));
+        }
+    }
+
+    private void UpdateQuiet()
+    {
+        var desk = _current;
+        var quiet = desk.IsReady
+            && _thinkings.Count == 0
+            && _seats.Values.All(seat => !seat.OwesAnswer);
+
+        // Ход кончился: стол стих или стих на новой версии
+        if (quiet && (!_quiet || _quietVersion != desk.Version))
+        {
+            Publish(new DeskQuiet<TRole>(desk.Version, Now));
+            _quietVersion = desk.Version;
+        }
+
+        _quiet = quiet;
+
+        if (!quiet)
+        {
+            return;
+        }
+
+        foreach (var waiter in _quietWaiters)
+        {
+            waiter.TrySetResult();
+        }
+
+        _quietWaiters.Clear();
+    }
+
+    private void Shutdown()
+    {
+        foreach (var thinking in _thinkings.Values)
+        {
+            _ = thinking.Signal.CancelAsync();
+        }
+
+        _thinkings.Clear();
+
+        foreach (var subscriber in _subscribers)
+        {
+            subscriber.Writer.TryComplete();
+        }
+
+        _subscribers.Clear();
+
+        foreach (var waiter in _quietWaiters)
+        {
+            waiter.TrySetCanceled();
+        }
+
+        _quietWaiters.Clear();
+    }
+
+    private int IndexOf(Type valueType, string key)
+    {
+        return _cards.FindIndex(card =>
+            card.ValueType == valueType
+            && string.Equals(card.Key, key, StringComparison.Ordinal));
+    }
+
+    private void Publish(DeskEvent<TRole> deskEvent)
     {
         foreach (var subscriber in _subscribers)
         {
@@ -289,319 +531,73 @@ public sealed class LiveDesk<TRole> : IAsyncDisposable
         }
     }
 
-    private void TryCompleteQuietWaiters()
+    // ─────────────────────────────────────────
+    // Состояние читателя и команды
+    // ─────────────────────────────────────────
+
+    private readonly record struct CardSlot(Type ValueType, string Key);
+
+    private sealed class SeatState(string name, SeatMode mode)
     {
-        if (_quietWaiters.Count == 0)
-        {
-            return;
-        }
+        public string Name { get; } = name;
 
-        _quietWaiters.RemoveAll(waiter =>
-        {
-            if (waiter.CancellationToken.IsCancellationRequested)
-            {
-                waiter.Completion.TrySetCanceled(waiter.CancellationToken);
-                return true;
-            }
+        public SeatMode Mode { get; } = mode;
 
-            return false;
-        });
-
-        if (!_current.IsReady || _attachedDeciders.Any(decider => decider.IsThinking))
-        {
-            return;
-        }
-
-        foreach (var waiter in _quietWaiters)
-        {
-            waiter.Completion.TrySetResult();
-        }
-
-        _quietWaiters.Clear();
+        public bool OwesAnswer { get; set; }
     }
 
-    internal abstract class ActiveSubscriber
+    private sealed class OpenThinking(Guid id, SeatState seat, CancellationTokenSource signal)
     {
-        public abstract bool IsThinking { get; }
+        public Guid Id { get; } = id;
 
-        public virtual bool RemoveWhenFinished => false;
+        public SeatState Seat { get; } = seat;
 
-        public abstract void OnDeskChanged(Desk<TRole> desk, bool triggeredByChange);
+        public CancellationTokenSource Signal { get; } = signal;
 
-        public abstract void Stop(long supersededByVersion);
+        public bool Superseded { get; set; }
     }
 
-    private sealed class AttachedExecutor<TDecision>(
-        LiveDesk<TRole> owner,
-        Func<Guid, Desk<TRole>, CancellationToken, IAsyncEnumerable<TDecision>> decide,
-        TimeProvider clock) : ActiveSubscriber, IAsyncDisposable
-        where TDecision : class
-    {
-        private CancellationTokenSource? _cts;
-        private Guid _sessionId;
-        private Task _running = Task.CompletedTask;
-        private volatile bool _thinking;
-
-        public override bool IsThinking => _thinking;
-
-        public override void OnDeskChanged(Desk<TRole> desk, bool triggeredByChange)
-        {
-            CancelCurrent(desk.Version);
-            if (!desk.IsReady)
-            {
-                return;
-            }
-
-            var cts = new CancellationTokenSource();
-            var sessionId = Guid.NewGuid();
-            _cts = cts;
-            _sessionId = sessionId;
-            _thinking = true;
-            owner.PublishFromRunner(new ThinkingStarted<TRole>(clock.GetUtcNow(), sessionId, desk));
-            _running = RunAsync(sessionId, desk, cts.Token);
-        }
-
-        public override void Stop(long supersededByVersion) => CancelCurrent(supersededByVersion);
-
-        public async ValueTask DisposeAsync()
-        {
-            owner.DetachSubscriber(this);
-            try
-            {
-                await _running;
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        }
-
-        private void CancelCurrent(long supersededByVersion)
-        {
-            if (_cts is { } existing)
-            {
-                _cts = null;
-                if (_thinking)
-                {
-                    _thinking = false;
-                    owner.PublishFromRunner(new ThinkingCanceled<TRole>(clock.GetUtcNow(), _sessionId, supersededByVersion));
-                }
-
-                existing.Cancel();
-                existing.Dispose();
-            }
-        }
-
-        private async Task RunAsync(Guid sessionId, Desk<TRole> basis, CancellationToken ct)
-        {
-            var count = 0;
-            try
-            {
-                await foreach (var item in decide(sessionId, basis, ct))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    count++;
-                    var decision = new Decision<TRole, TDecision>(Guid.NewGuid(), item, basis);
-                    owner.PublishFromRunner(new Decided<TRole, TDecision>(clock.GetUtcNow(), sessionId, decision));
-                }
-
-                if (_sessionId == sessionId && !ct.IsCancellationRequested)
-                {
-                    _thinking = false;
-                    owner.PublishFromRunner(new ThinkingCompleted<TRole>(clock.GetUtcNow(), sessionId, count));
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-            }
-            catch (Exception ex)
-            {
-                if (_sessionId == sessionId)
-                {
-                    _thinking = false;
-                    owner.PublishFromRunner(new ThinkingFailed<TRole>(clock.GetUtcNow(), sessionId, ex));
-                }
-            }
-        }
-    }
-
-    private sealed class OneShotDecider<TDecision> : ActiveSubscriber
-        where TDecision : class
-    {
-        private readonly LiveDesk<TRole> _owner;
-        private readonly Func<Guid, Desk<TRole>, CancellationToken, IAsyncEnumerable<TDecision>> _decide;
-        private readonly TimeProvider _clock;
-        private readonly TaskCompletionSource<IReadOnlyList<Decision<TRole, TDecision>>> _tcs;
-        private readonly CancellationToken _externalCt;
-        private CancellationTokenSource? _cts;
-        private Guid _sessionId;
-        private volatile bool _thinking;
-
-        public OneShotDecider(
-            LiveDesk<TRole> owner,
-            Func<Guid, Desk<TRole>, CancellationToken, IAsyncEnumerable<TDecision>> decide,
-            TimeProvider clock,
-            TaskCompletionSource<IReadOnlyList<Decision<TRole, TDecision>>> tcs,
-            CancellationToken externalCt)
-        {
-            _owner = owner;
-            _decide = decide;
-            _clock = clock;
-            _tcs = tcs;
-            _externalCt = externalCt;
-        }
-
-        public override bool IsThinking => _thinking;
-
-        public override bool RemoveWhenFinished => true;
-
-        public override void OnDeskChanged(Desk<TRole> desk, bool triggeredByChange)
-        {
-            CancelCurrent(desk.Version);
-            if (_externalCt.IsCancellationRequested)
-            {
-                _tcs.TrySetCanceled(_externalCt);
-                return;
-            }
-
-            if (!desk.IsReady)
-            {
-                return;
-            }
-
-            var linked = CancellationTokenSource.CreateLinkedTokenSource(_externalCt);
-            var sessionId = Guid.NewGuid();
-            _cts = linked;
-            _sessionId = sessionId;
-            _thinking = true;
-            _owner.PublishFromRunner(new ThinkingStarted<TRole>(_clock.GetUtcNow(), sessionId, desk));
-            _ = RunOnceAsync(sessionId, desk, linked.Token);
-        }
-
-        public override void Stop(long supersededByVersion)
-        {
-            CancelCurrent(supersededByVersion);
-            _tcs.TrySetCanceled();
-        }
-
-        public void CancelExternal()
-        {
-            _owner.DetachSubscriber(this);
-            _tcs.TrySetCanceled(_externalCt);
-        }
-
-        private void CancelCurrent(long supersededByVersion)
-        {
-            if (_cts is { } existing)
-            {
-                _cts = null;
-                if (_thinking)
-                {
-                    _thinking = false;
-                    _owner.PublishFromRunner(new ThinkingCanceled<TRole>(_clock.GetUtcNow(), _sessionId, supersededByVersion));
-                }
-
-                existing.Cancel();
-                existing.Dispose();
-            }
-        }
-
-        private async Task RunOnceAsync(Guid sessionId, Desk<TRole> basis, CancellationToken ct)
-        {
-            var results = new List<Decision<TRole, TDecision>>();
-            try
-            {
-                await foreach (var item in _decide(sessionId, basis, ct))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var decision = new Decision<TRole, TDecision>(Guid.NewGuid(), item, basis);
-                    results.Add(decision);
-                    _owner.PublishFromRunner(new Decided<TRole, TDecision>(_clock.GetUtcNow(), sessionId, decision));
-                }
-
-                if (_sessionId == sessionId && !ct.IsCancellationRequested)
-                {
-                    _thinking = false;
-                    _owner.PublishFromRunner(new ThinkingCompleted<TRole>(_clock.GetUtcNow(), sessionId, results.Count), this);
-                    _tcs.TrySetResult(results);
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested && !_externalCt.IsCancellationRequested)
-            {
-            }
-            catch (OperationCanceledException) when (_externalCt.IsCancellationRequested)
-            {
-                _thinking = false;
-                _owner.DetachSubscriber(this);
-                _tcs.TrySetCanceled(_externalCt);
-            }
-            catch (Exception ex)
-            {
-                if (_sessionId == sessionId)
-                {
-                    _thinking = false;
-                    _owner.PublishFromRunner(new ThinkingFailed<TRole>(_clock.GetUtcNow(), sessionId, ex), this);
-                    _tcs.TrySetException(ex);
-                }
-            }
-        }
-    }
-
-    internal sealed class ManualSubscriber<TDecision>(LiveDesk<TRole> owner, TimeProvider clock)
-        : ActiveSubscriber, IAsyncDisposable
-        where TDecision : class
-    {
-        public override bool IsThinking => false;
-
-        public Decision<TRole, TDecision> Decide(TDecision? value)
-        {
-            var basis = owner.Current;
-            var sessionId = Guid.NewGuid();
-            var decision = new Decision<TRole, TDecision>(Guid.NewGuid(), value, basis);
-            owner.PublishFromRunner(new Decided<TRole, TDecision>(clock.GetUtcNow(), sessionId, decision));
-            return decision;
-        }
-
-        public override void OnDeskChanged(Desk<TRole> desk, bool triggeredByChange)
-        {
-        }
-
-        public override void Stop(long supersededByVersion)
-        {
-        }
-
-        public ValueTask DisposeAsync()
-        {
-            owner.DetachSubscriber(this);
-            return ValueTask.CompletedTask;
-        }
-    }
-
-    private abstract record DeskCommand;
+    private abstract record Command;
 
     private sealed record PutCardCommand(
         Type ValueType,
         string Key,
-        Type Author,
-        CardState State,
-        string? StaleBecause,
-        Func<int, Card> Factory,
-        Func<DateTimeOffset, Card, Desk<TRole>, DeskEvent<TRole>> EventFactory) : DeskCommand;
+        Func<Card?, Card> Next) : Command;
 
-    private sealed record RemoveCardCommand(Type ValueType, string Key) : DeskCommand;
+    private sealed record RemoveCardCommand(
+        Type ValueType,
+        string Key) : Command;
 
-    private sealed record AttachDeciderCommand(ActiveSubscriber Subscriber) : DeskCommand;
+    private sealed record TakeSeatCommand(
+        string Name,
+        SeatMode Mode) : Command;
 
-    private sealed record DetachDeciderCommand(ActiveSubscriber Subscriber) : DeskCommand;
+    private sealed record LeaveSeatCommand(string Name) : Command;
 
-    private sealed record RunnerProgressCommand(DeskEvent<TRole> Event, ActiveSubscriber? FinishedSubscriber) : DeskCommand;
+    private sealed record StartThinkingCommand(
+        string Seat,
+        Guid Id,
+        CancellationTokenSource Signal,
+        long? OnlyAtVersion,
+        TaskCompletionSource<Desk<TRole>?> Basis) : Command;
 
-    private sealed record WaitQuietCommand(TaskCompletionSource Completion, CancellationToken CancellationToken) : DeskCommand;
+    private sealed record PublishDecisionCommand(
+        Guid Thinking,
+        Func<long, DateTimeOffset, DeskEvent<TRole>> Decided) : Command;
 
-    private sealed record SubscribeEventsCommand(Channel<DeskEvent<TRole>> Channel) : DeskCommand;
+    private sealed record CompleteThinkingCommand(
+        Guid Thinking,
+        int Emitted) : Command;
 
-    private sealed record UnsubscribeEventsCommand(Channel<DeskEvent<TRole>> Channel) : DeskCommand;
+    private sealed record AbandonThinkingCommand(Guid Thinking) : Command;
 
-    private sealed record CardSlot(Type ValueType, string Key, Card Card);
+    private sealed record FailThinkingCommand(
+        Guid Thinking,
+        Exception Error) : Command;
 
-    private sealed record QuietWaiter(TaskCompletionSource Completion, CancellationToken CancellationToken);
+    private sealed record WaitQuietCommand(TaskCompletionSource Waiter) : Command;
+
+    private sealed record SubscribeCommand(Channel<DeskEvent<TRole>> Channel) : Command;
+
+    private sealed record UnsubscribeCommand(Channel<DeskEvent<TRole>> Channel) : Command;
 }

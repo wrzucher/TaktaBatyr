@@ -1,6 +1,6 @@
 <Solution>
   <Folder Name="/src/">
-	<Project Path="src/TaktaBatyr/TaktaBatyr.csproj" />
-	<Project Path="src/TaktaBatyr.Tests/TaktaBatyr.Tests.csproj" />
+    <Project Path="src/TaktaBatyr/TaktaBatyr.csproj" />
+    <Project Path="src/TaktaBatyr.Tests/TaktaBatyr.Tests.csproj" />
   </Folder>
 </Solution>

@@ -2457,3 +2457,277 @@ public sealed class ConsultantProjections
 }
 ```
 
+## 5я3. Правки README владельца: стол с ролями без взаимодействия (2026-12-13)
+
+Слова владельца: забери изменения в main и дай анализ последнего решения.
+
+В `main` TaktaBatyr нового нет (`35ba1f6` — мой). Правки владельца — в его рабочей копии README, не закоммичены
+(+22 −11). Решено в них:
+
+- формула сверху: стол — карточки, карточка — решение, решение принимает роль, роль решает по карточкам;
+- стол — всё, что видит маман в момент решения, включая разговор;
+- у Жазбы нет поведения, только состояние: свежая, обновляется, устарела, пустая; обновлять и отзывать — маман;
+- проекция решений — не TaktaBatyr: Жазба уже лежит на конкретном столе, проекцией занимается маман;
+- супервизия — скорее отдельный маман, значит, отдельный стол;
+- взаимодействие маманов — отдельная проблема, не факт, что часть фреймворка;
+- цель — рабочий стол с ролями.
+
+Мой разбор **[П]:**
+
+- Согласен: это разрез из `analysis.md` (ядро — модель данных, координация снаружи). Снимает противоречия 1, 3,
+  4 из 5ш; второе — почти (строка 65 убрана).
+- Двусмысленно «проекцией занимается маман»: автор или читатель? Автор должен знать каждого читателя — ловушка
+  5я. Читатель (его исполнитель: ИИ-переходник, экран, код читает тип) — 5я2. Я за читателя.
+- Следствие: в TaktaBatyr один стол. Уходят из версии 4: `Seat.Show`, `Link`, `GuardedBy`, `ReviewedBy`,
+  правила 3–4, `QuietAsync`, эффекты. Остаются: `Card<T>`, состояния, снимок, роль, ручка автора, живой стол с
+  одним правилом.
+- Взаимодействие — несколько строк кода продукта на связь: подписка на решения одного стола, ручка карточки на
+  другом. Повторится в двух продуктах — отдельный пакет над TaktaBatyr, не ядро.
+- Мелочи: «пустая» — не четвёртое состояние, а другая ось (пустая карточка может обновляться); «Токта» в формуле
+  и Takta в заголовке; «system-сообщения, которых не видит пользователь» рядом со «стол включает разговор».
+
+Набросок ядра:
+
+```csharp
+public interface IRole<TDecision>
+    where TDecision : class
+{
+    RoleId Id { get; }
+
+    IAsyncEnumerable<TDecision> DecideAsync(
+        Desk desk,
+        CancellationToken ct);
+}
+
+public sealed record Decided<TDecision>(
+    TDecision Decision,
+    RoleId By,
+    Desk Basis);
+
+/// Живой стол одной роли.
+/// Изменился и ни одна карточка не обновляется — роль решает.
+/// Новое изменение отменяет недорешённое.
+public sealed class LiveDesk<TDecision> : IAsyncDisposable
+    where TDecision : class
+{
+    public LiveDesk(IRole<TDecision> role);
+
+    public CardHandle<T> Connect<T>(string key, RoleId author)
+        where T : class;
+
+    public IAsyncEnumerable<Decided<TDecision>> DecisionsAsync(
+        CancellationToken ct);
+}
+```
+
+Снаружи, код продукта:
+
+```csharp
+var escalated = consultantDesk.Connect<Escalation>("escalated", escalator.Id);
+
+await foreach (var decided in escalatorDesk.DecisionsAsync(ct))
+{
+    await escalated.SetAsync(decided.Decision, ct);
+}
+```
+
+## 5я4. Прототип v5 в TaktaBatyr `81862be` (2026-12-13)
+
+Слова владельца: забери, я закоммитил и запушил; там прототип, целиком не смотрел и не утверждал.
+
+Пришло: `contract-v5.md`, `src/TaktaBatyr/Contracts.cs`, `LiveDesk.cs` (607 строк), два теста, сборочные
+файлы. README владельца в коммит не вошёл — правки по-прежнему локальные.
+
+Проверено:
+
+- сборка зелёная;
+- `dotnet test` не запускается: xunit.v3 без `Microsoft.NET.Test.Sdk` и раннера — testhost не найден;
+- тест-exe: `ManualSeat_…` зелёный; главный `AttachedExecutor_…` висит вечно (убит через 30 с). Причина: строка
+  56 ждёт `QuietAsync`, пока `StageInstruction` в `Updating`, а `QuietAsync` по коду ждёт `IsReady`.
+
+Мой разбор **[П]:**
+
+Направление верное — ровно разрез из README владельца и 5я3: один живой стол, `Card<T>` всегда типизирована,
+проекций и текста в ядре нет, 0..N решений через `IAsyncEnumerable`, варианты — наследники одного типа,
+взаимодействие снаружи через поток событий, один читатель `Channel`.
+
+Расходится с решённым:
+
+1. Карточку может менять кто угодно от имени кого угодно: `Put<TAuthor, T>` — автор просто generic-параметр.
+   Ключ карточки — тип + ключ без автора: два автора с одним типом перезатрут друг друга. В версии 4 была ручка
+   автора `CardConnection`.
+2. За столом может сидеть несколько решателей (`_attachedDeciders` — список). README: за столом один маман.
+3. Состояние решателя (`_thinking`, `_sessionId`, `_cts`) меняют и поток стола, и поток исполнителя. Гонка:
+   исполнитель прошёл проверку `_sessionId == sessionId`, стол начал новую сессию, исполнитель сбросил
+   `_thinking` — `QuietAsync` вернётся, пока новая сессия ещё думает. Правило «один читатель» нарушено.
+4. `Decision.Value` и `ManualSeat.Decide(TDecision?)` допускают `null`; молчание — это ноль решений.
+5. `contract-v5.md`: пункты без пометки = «зафиксировано с владельцем», а владелец не утверждал.
+
+Открыто:
+
+- Автор поставил `Updating` и пропал — ход не кончается никогда. Нужен ответ: срок, `Stale`, или забота автора.
+- Три способа посадки (`Attach`, `AttachManual`, `DecideOnceAsync`) — нужны ли сейчас все. Человек отдельной
+  посадкой — нормально; разовый запрос — до первой нужды.
+- `Guid sessionId` в сигнатуре исполнителя — ради склейки с логом ИИ; инфраструктура в контракте роли.
+- `Type Author`, `Type ValueType` в публичных записях.
+- Нет теста на главное: решение одного стола — карточка на другом.
+- Длинные строки в коде и документе, табы в блоках кода.
+
+## 5я5. Прототип v5: несколько исполнителей, ручка автора, исполнитель сам по себе (2026-12-13)
+
+Слова владельца: несколько решателей за столом — не уверен, минус или плюс, критика. «Карточку может менять кто
+угодно» — покажи срез контрактов и применения, прототип не видел; минимум, хорошо отформатировано. Гонка —
+думать отдельно: хотел, чтобы исполнитель работал сам по себе, по своей логике; больше событий, меньше
+контрактов — не знает, правильно ли. «Зафиксировано с владельцем» — пока пусть. Чуть улучшить и показать.
+
+Мой разбор **[П]:**
+
+- Несколько решателей — плюс при условии: роль за столом одна (стол типизирован ролью, исполнитель — той же
+  роли), исполнителей несколько. Это инвариант README в действии: ИИ и человек за одним столом — система
+  подсказок; теневой ИИ рядом с человеком — бенчмарк. Решение помечено исполнителем; чьё пойдёт дальше — решает
+  внешняя связка, не ядро. В прототипе решение не помечено — не различить.
+- Ручка автора: `Connect<TAuthor, T>()` → `CardHandle<T>`; второй автор на тот же тип и ключ — ошибка; снять
+  карточку — `DisposeAsync` ручки.
+- Исполнитель сам по себе — правильно, и это же лечит гонку: исполнитель не трогает состояние стола, а шлёт
+  команды в очередь (`Think`, `Decide`, `Dispose`). Кто думает — знает только читатель очереди.
+  «Стол изменился» — сигнал `Superseded`, а не принудительная отмена: что делать — решает исполнитель.
+- Реактивная посадка (`Attach`) — обвязка поверх места, не ядро. `DecideOnceAsync` — убрать до нужды.
+- Риск «больше событий»: события — тоже контракт, их форма и порядок. Держать их фактами о случившемся, без
+  команд.
+- Открыто: автор поставил `Updating` и пропал.
+
+Контракт:
+
+```csharp
+public sealed class LiveDesk<TRole> : IAsyncDisposable
+    where TRole : IRole
+{
+    public Desk<TRole> Current { get; }
+
+    public CardHandle<T> Connect<TAuthor, T>(string key = "")
+        where TAuthor : IRole
+        where T : class;
+
+    public Task QuietAsync(CancellationToken ct = default);
+
+    public IAsyncEnumerable<DeskEvent<TRole>> EventsAsync(CancellationToken ct = default);
+}
+
+public sealed class CardHandle<T> : IAsyncDisposable
+    where T : class
+{
+    public void Set(T? value);
+    public void MarkUpdating();
+    public void MarkStale(string because);
+    public ValueTask DisposeAsync();
+}
+
+public static Seat<TRole, TDecision> Sit<TRole, TDecision>(
+    this LiveDesk<TRole> desk,
+    string name);
+
+public sealed class Seat<TRole, TDecision> : IAsyncDisposable
+{
+    public string Name { get; }
+    public Desk<TRole> Current { get; }
+    public Thinking<TRole, TDecision> Think();
+}
+
+public sealed class Thinking<TRole, TDecision> : IAsyncDisposable
+{
+    public Guid Id { get; }
+    public Desk<TRole> Basis { get; }
+    public CancellationToken Superseded { get; }
+    public void Decide(TDecision decision);
+    public void Fail(Exception error);
+    public ValueTask DisposeAsync();
+}
+
+public sealed record Decision<TRole, TDecision>(
+    Guid Id,
+    string Seat,
+    TDecision Value,
+    Desk<TRole> Basis);
+
+public interface IExecutor<TRole, TDecision>
+{
+    IAsyncEnumerable<TDecision> DecideAsync(
+        Desk<TRole> desk,
+        Guid thinkingId,
+        CancellationToken ct);
+}
+
+public static IAsyncDisposable Attach<TRole, TDecision>(
+    this LiveDesk<TRole> desk,
+    IExecutor<TRole, TDecision> executor,
+    string name);
+```
+
+События: `CardChanged`, `CardRemoved`, `ThinkingStarted`, `Decided`, `ThinkingCompleted`, `ThinkingCanceled`,
+`ThinkingFailed`; у событий исполнителя — имя места.
+
+## 5я6. События стола целиком (2026-12-13)
+
+Слова владельца: где все события в контракте? Показанное вроде ок, но событий не видно, чтобы связность
+уменьшить.
+
+Мой ответ **[П]:** команды — только у тех, кто что-то меняет (ручка автора, место, размышление); всё остальное —
+события. Обвязка «стол готов — думай», связка столов, экран человека, журнал — подписчики событий.
+
+Добавил к 5я5: `DeskReady` (изменился и готов — правило 1 событием), `DeskQuiet` (ход кончился событием;
+`QuietAsync` — ожидание его), `SeatTaken` / `SeatLeft`, `ThinkingSuperseded` (сигнал вместо отмены),
+`ThinkingAbandoned` (бросил сам) вместо `ThinkingCanceled`; `Thinking.Abandon()`; `Decision.Thinking`.
+
+```csharp
+public abstract record DeskEvent<TRole>(
+    long DeskVersion,
+    DateTimeOffset At)
+    where TRole : IRole;
+
+// Стол
+CardChanged<TRole>(DeskVersion, At, Card Card, Desk<TRole> Desk)
+CardRemoved<TRole>(DeskVersion, At, Type Author, Type ValueType, string Key, Desk<TRole> Desk)
+DeskReady<TRole>(DeskVersion, At, Desk<TRole> Desk)
+DeskQuiet<TRole>(DeskVersion, At)
+
+// Исполнители
+SeatTaken<TRole>(DeskVersion, At, string Seat)
+SeatLeft<TRole>(DeskVersion, At, string Seat)
+ThinkingStarted<TRole>(DeskVersion, At, string Seat, Guid Thinking, Desk<TRole> Basis)
+ThinkingSuperseded<TRole>(DeskVersion, At, string Seat, Guid Thinking)
+Decided<TRole, TDecision>(DeskVersion, At, Decision<TRole, TDecision> Decision)
+ThinkingCompleted<TRole>(DeskVersion, At, string Seat, Guid Thinking, int Emitted)
+ThinkingAbandoned<TRole>(DeskVersion, At, string Seat, Guid Thinking)
+ThinkingFailed<TRole>(DeskVersion, At, string Seat, Guid Thinking, Exception Error)
+```
+
+`Attach` — цикл по событиям: `DeskReady` → бросить прошлое размышление, начать новое, исполнитель получает
+`Superseded` как `ct`. Риски: двенадцать событий — тоже API; медленный подписчик копит очередь без границ.
+
+## 5я7. Прототип переделан, документация в порядке (2026-12-13)
+
+Слова владельца: это конечно API; отдельно думать, как поверхность API отразить в ControlBatyr, чтобы
+генерировалась документация. Править прототип, табы и мелочи, привести в порядок всю документацию.
+
+Сделано (в рабочей копии TaktaBatyr, не закоммичено):
+
+- ядро по 5я5–5я6: `Connect` → `CardHandle`, `Sit` → `Seat` → `Thinking`, двенадцать событий, `Attach` —
+  обвязка на событиях; `DecideOnceAsync`, `ManualSeat` убраны; файлы `Contracts.cs`, `Events.cs`,
+  `CardHandle.cs`, `Seats.cs`, `Executors.cs`, `LiveDesk.cs`;
+- нашёл при тестах гонку: реактивный исполнитель получал `DeskReady`, а пока просил размышление, стол уже стал
+  неготов — думал на неготовом столе (5 из 30 прогонов). Лечение **[П]:** `Seat.TryThinkAsync(deskVersion)` —
+  думать, только если стол той же версии; иначе придёт свой `DeskReady`;
+- конец хода: реактивное место «должно ответить» на каждый готовый стол — иначе `QuietAsync` возвращался
+  раньше, чем обвязка успевала начать думать;
+- `DeskQuiet` — на переходе в тишину и на каждой новой версии тихого стола;
+- `dotnet test` работает: `global.json` с Microsoft.Testing.Platform, xunit.v3 4.0.3 (как FocusBatyr);
+  девять тестов; 60 прогонов подряд и 60 по шесть параллельно — без падений;
+- табы убраны из `Directory.Build.props`, `Directory.Packages.props`, `nuget.config`, `.slnx`, `.csproj`,
+  `contract-v5.md`;
+- документация: `contract-v5.md` переписан под код, пометки честные; `docs/technical/README.md` — решения
+  владельца из правки README, предложения обновлены, устаревшее «отменять только зависящее» убрано;
+  `analysis.md` — раздел «После разбора»; `AGENTS.md` — раздел «Код»; журнал дополнен 5я3–5я7.
+
+Открыто: поверхность API в ControlBatyr (у FocusBatyr уже есть `ControlBatyrProfile` и `docs/api` — образец);
+автор пропал в `Updating`; очередь медленного подписчика без границ.
+

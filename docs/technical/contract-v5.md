@@ -1,129 +1,321 @@
 # Контракт TaktaBatyr, версия 5
 
-Рабочий прототип ядра в [`src/TaktaBatyr/`](../../src/TaktaBatyr/). Что изменилось относительно [версии 4](contract-v4.md) и разбора в [analysis.md](analysis.md):
+Рабочий прототип ядра — [`src/TaktaBatyr/`](../../src/TaktaBatyr/), тесты —
+[`src/TaktaBatyr.Tests/`](../../src/TaktaBatyr.Tests/). 2026-12-13.
 
-- **проекции, текст и медиа полностью вынесены за пределы `TaktaBatyr`** — в ядре нет ни `TextContent`, ни `MediaContent`, ни `ReadOnlyMemory<byte>`, ни `Note`: как роль увидела карточки и как её решение покажут дальше — забота внешнего слоя (`FocusBatyr`, переходника ИИ, экрана человека);
-- **убраны `GuardedBy`, `ReviewedBy`, `CardEffect` и граф связей из ядра** — ядро сфокусировано на одном живом столе роли (`LiveDesk<TRole>`), к которому можно приложить и воркфлоу, и автономного агента, и экран оператора;
-- **обход разнородных `Card<T>` без `object` и рефлексии** — через `ICardVisitor`;
-- **событийная модель вместо голого «а теперь реши»** — решатели подключаются к столу и отключаются от него (`Attach` / `AttachManual` / `DisposeAsync`), поток решений одной сессии размышления — `IAsyncEnumerable<TDecision>` (`0..N` решений), а вся жизнь стола выходит наружу единым потоком `DeskEvent<TRole>`.
+Пометки: без пометки — решение или направление владельца; **[П]** — предложение агента, владелец не утверждал.
 
-Пометки: без пометки — зафиксировано с владельцем; **[П]** — предложение агента в прототипе.
+## Что изменилось относительно версии 4
 
-## Ядро (`src/TaktaBatyr/Contracts.cs`)
+- Ядро — один живой стол роли. Связи между столами, `GuardedBy`, `ReviewedBy`, эффекты карточек из ядра
+  ушли: взаимодействие маманов — не часть TaktaBatyr, оно снаружи, на событиях.
+- Проекций, текста и медиа в ядре нет: как роль видит карточки — забота её исполнителя.
+- У карточки нет поведения, только состояние.
+- Больше событий, меньше контрактов: исполнитель живёт сам по себе, стол рассказывает событиями, что
+  случилось.
+- Карточку меняет только автор — через ручку **[П]**.
+- За столом одна роль, исполнителей у неё может быть несколько; решение помечено местом исполнителя **[П]**.
+- Изменение стола — сигнал размышлению, а не принудительная отмена; отменяет обвязка `Attach` **[П]**.
+
+## Как работает стол
+
+1. Автор подключает карточку и получает ручку. Карточка сразу на столе, пустая.
+2. Любое изменение карточки — новая версия стола и событие `CardChanged`.
+3. Стол изменился и ни одна карточка не обновляется — событие `DeskReady`.
+4. Исполнитель думает на снимке стола и выдаёт ноль, одно или несколько решений.
+5. Стол изменился под размышлением — событие `ThinkingSuperseded` и сигнал `Superseded`.
+6. Стол готов, никто не думает, реактивные места ответили — событие `DeskQuiet`: ход кончился.
+
+Все изменения применяет один читатель очереди, без блокировок. Исполнитель и автор состояние стола не трогают —
+шлют команды в очередь.
+
+## Роль, карточка, стол, решение
 
 ```csharp
-namespace TaktaBatyr;
-
+/// Роль — позиция за столом. Тип-метка.
+/// Чат, книги, клиент — тоже роли: внешние, без решений.
 public interface IRole;
 
+/// Роль, которая принимает решения типа TDecision.
+/// Разные виды решений одной роли — наследники одного типа.
 public interface IRole<TDecision> : IRole
-	where TDecision : class;
+    where TDecision : class;
+
 
 public enum CardState
 {
-	Fresh,
-	Updating,
-	Stale,
+    Fresh,
+
+    /// Пока такая карточка есть, стол не готов.
+    Updating,
+
+    Stale,
 }
 
-public interface ICardVisitor
-{
-	void Visit<T>(Card<T> card)
-		where T : class;
-}
 
+/// Карточка с одним типом и ключом на столе одна; менять её может только автор.
 public abstract record Card(
-	string Key,
-	Type Author,
-	int Version,
-	CardState State,
-	string? StaleBecause = null)
+    string Key,
+    Type Author,
+    int Version,
+    CardState State,
+    string? StaleBecause)
 {
-	public abstract Type ValueType { get; }
+    public abstract Type ValueType { get; }
 
-	public abstract void Accept(ICardVisitor visitor);
+    /// Обход карточек разных типов без приведений.
+    public abstract void Accept(ICardVisitor visitor);
 }
 
+
+/// Значение null — карточка пуста.
 public sealed record Card<T>(
-	string Key,
-	Type Author,
-	int Version,
-	CardState State,
-	T? Value,
-	string? StaleBecause = null) : Card(Key, Author, Version, State, StaleBecause)
-	where T : class;
+    string Key,
+    Type Author,
+    int Version,
+    CardState State,
+    T? Value,
+    string? StaleBecause = null)
+    : Card(Key, Author, Version, State, StaleBecause)
+    where T : class;
 
-public sealed record Desk<TRole>(long Version, IReadOnlyList<Card> Cards)
-	where TRole : IRole
+
+/// Стол — всё, что видит роль в момент решения. Неизменяемый снимок.
+public sealed record Desk<TRole>(
+    long Version,
+    IReadOnlyList<Card> Cards)
+    where TRole : IRole
 {
-	public bool IsReady => Cards.All(card => card.State != CardState.Updating);
+    /// Ни одна карточка не обновляется.
+    public bool IsReady { get; }
 
-	public Card<T>? FindCard<T>(string key = "") where T : class;
-	public T? Get<T>(string key = "") where T : class;
+    public Card<T>? FindCard<T>(string key = "");
+
+    public T? Get<T>(string key = "");
 }
 
+
+/// Молчание — ноль решений, поэтому значение не бывает пустым.
 public sealed record Decision<TRole, TDecision>(
-	Guid Id,
-	TDecision? Value,
-	Desk<TRole> Basis)
-	where TRole : IRole
-	where TDecision : class;
+    Guid Id,
+    string Seat,
+    Guid Thinking,
+    TDecision Value,
+    Desk<TRole> Basis);
 ```
 
-`Guid Id` у `Decision` и `Guid sessionId` у вызова исполнителя дают жёсткий ключ склейки: внешний слой (например, `FocusBatyr` или адаптер LLM) пишет у себя в лог точный промпт/эпизод под тем же идентификатором, не таща байты и строки в `TaktaBatyr`.
-
-## Решатели, подключение к столу и поток событий **[П]**
+## Живой стол и ручка автора **[П]**
 
 ```csharp
-public interface IExecutor<TRole, TDecision>
-	where TRole : IRole<TDecision>
-	where TDecision : class
+public sealed class LiveDesk<TRole> : IAsyncDisposable
+    where TRole : IRole
 {
-	IAsyncEnumerable<TDecision> DecideAsync(
-		Guid sessionId,
-		Desk<TRole> desk,
-		CancellationToken ct);
+    public Desk<TRole> Current { get; }
+
+    /// Подключить автора карточки. Карточка сразу на столе, пустая.
+    /// Второй автор на тот же тип и ключ — InvalidOperationException.
+    public CardHandle<T> Connect<TAuthor, T>(string key = "")
+        where TAuthor : IRole
+        where T : class;
+
+    /// Дождаться конца хода.
+    public Task QuietAsync(CancellationToken ct = default);
+
+    /// События с момента вызова.
+    public IAsyncEnumerable<DeskEvent<TRole>> EventsAsync(CancellationToken ct = default);
 }
 
-public sealed class LiveDesk<TRole> : IAsyncDisposable
-	where TRole : IRole
+
+/// Менять карточку может только тот, у кого ручка.
+public sealed class CardHandle<T> : IAsyncDisposable
+    where T : class
 {
-	public Desk<TRole> Current { get; }
+    public Type Author { get; }
 
-	public void Put<TAuthor, T>(T? value, string key = "")
-		where TAuthor : IRole where T : class;
+    public string Key { get; }
 
-	public void MarkUpdating<TAuthor, T>(string key = "")
-		where TAuthor : IRole where T : class;
+    /// Новая версия, свежая. null — карточка пуста.
+    public void Set(T? value);
 
-	public void MarkStale<TAuthor, T>(string because, string key = "")
-		where TAuthor : IRole where T : class;
+    public void MarkUpdating();
 
-	public void Remove<T>(string key = "") where T : class;
+    public void MarkStale(string because);
 
-	public Task QuietAsync(CancellationToken ct = default);
-
-	public IAsyncEnumerable<DeskEvent<TRole>> EventsAsync(CancellationToken ct = default);
+    /// Автор ушёл — карточка снята, авторство свободно.
+    public ValueTask DisposeAsync();
 }
 ```
 
-Три способа работы роли со столом (расширения `LiveDeskExtensions`):
+## Места и размышления **[П]**
 
-1. **Реактивная посадка (`desk.Attach(executor)`)** — роль сидит за столом постоянно; когда стол изменился и `IsReady` (нет карточек `Updating`), запускается `DecideAsync`, любое новое изменение стола отменяет текущее размышление через `CancellationToken`; `DisposeAsync()` снимает роль со стола.
-2. **Свободная посадка человека / внешнего агента (`desk.AttachManual<TRole, TDecision>()`)** — никто не командует «решай сейчас»: участник смотрит `Current` / `EventsAsync` и в любой момент сам вызывает `seat.Decide(value)`, публикуя `Decided` со снимком стола.
-3. **Разовый запрос для шага воркфлоу (`desk.DecideOnceAsync(executor, ct)`)** — обёртка поверх того же механизма для кода, где нужно дождаться одного такта решений и пойти дальше.
+```csharp
+public enum SeatMode
+{
+    /// Решает, когда хочет: человек, автономный агент.
+    /// Ход ждёт его, только пока он думает.
+    Free,
 
-### Полный набор событий стола (`DeskEvent<TRole>`) **[П]**
+    /// Отвечает на каждое «стол готов». Ход ждёт его ответа.
+    Reactive,
+}
 
-- `CardPut<TRole, T>` — карточка добавлена, обновлена или сменила `CardState` (`Fresh` / `Updating` / `Stale`);
-- `CardRemoved<TRole>` — карточка убрана со стола;
-- `ThinkingStarted<TRole>` — подключённый исполнитель начал размышление на снимке `Basis`;
-- `ThinkingCanceled<TRole>` — размышление отменено более новой версией стола;
-- `Decided<TRole, TDecision>` — выпущено очередное решение со снимком `Basis`;
-- `ThinkingCompleted<TRole>` — сессия размышления завершилась (`EmittedCount == 0` означает «промолчал»);
-- `ThinkingFailed<TRole>` — ошибка исполнителя.
 
-### Про «несколько решений» и «разные решения одной роли» **[П]**
+public static class LiveDeskExtensions
+{
+    /// Посадить исполнителя роли. Имя места уникально.
+    public static Seat<TRole, TDecision> Sit<TRole, TDecision>(
+        this LiveDesk<TRole> desk,
+        string name,
+        SeatMode mode = SeatMode.Free);
 
-- **Несколько решений за один подход (`0..N`)** — поддерживается нативно через `IAsyncEnumerable<TDecision>`: `0` — промолчал, `1` — обычный ответ, `N` — цепочка (например, `Thought` → `RequestFile` → `Reply`).
-- **Разные виды решений у одной роли** — лучше оформлять **иерархией одного базового `abstract record` роли** (например, `ConsultantDecision = Reply | Escalate | Thought`), а не навешиванием пяти независимых `IRole<T1>, IRole<T2>` на одну роль. Тогда за одно обращение к модели у роли единая схема выбора, нет гонки между двумя «головами» одной и той же роли за одним столом, а наружу в `EventsAsync` все варианты легко разбираются обычным `switch` по типу `decision.Value`.
+    /// Посадить исполнителя-функцию реактивно. Обвязка на событиях.
+    public static IAsyncDisposable Attach<TRole, TDecision>(
+        this LiveDesk<TRole> desk,
+        IExecutor<TRole, TDecision> executor,
+        string name);
+}
+
+
+public sealed class Seat<TRole, TDecision> : IAsyncDisposable
+{
+    public string Name { get; }
+
+    public SeatMode Mode { get; }
+
+    public Desk<TRole> Current { get; }
+
+    /// Начать думать на текущем столе.
+    public Task<Thinking<TRole, TDecision>> ThinkAsync();
+
+    /// Начать думать, только если стол всё ещё этой версии; иначе null.
+    public Task<Thinking<TRole, TDecision>?> TryThinkAsync(long deskVersion);
+
+    /// Встать из-за стола. Недодуманное брошено.
+    public ValueTask DisposeAsync();
+}
+
+
+public sealed class Thinking<TRole, TDecision> : IAsyncDisposable
+{
+    public Guid Id { get; }
+
+    public string Seat { get; }
+
+    /// Стол, на котором думаем.
+    public Desk<TRole> Basis { get; }
+
+    /// Стол изменился или закрыт. Сигнал: бросать или дописать — решает исполнитель.
+    public CancellationToken Superseded { get; }
+
+    public Decision<TRole, TDecision> Decide(TDecision decision);
+
+    public void Abandon();
+
+    public void Fail(Exception error);
+
+    /// Додумал.
+    public ValueTask DisposeAsync();
+}
+
+
+/// Исполнитель-функция: ИИ или код.
+public interface IExecutor<TRole, TDecision>
+    where TRole : IRole<TDecision>
+    where TDecision : class
+{
+    IAsyncEnumerable<TDecision> DecideAsync(
+        Desk<TRole> desk,
+        Guid thinkingId,
+        CancellationToken ct);
+}
+```
+
+`thinkingId` — ключ склейки: переходник ИИ пишет у себя промпт под тем же идентификатором, текст в
+TaktaBatyr не попадает.
+
+## События **[П]**
+
+Все — наследники `DeskEvent<TRole>(long DeskVersion, DateTimeOffset At)`. Только факты, без команд; порядок —
+порядок очереди стола.
+
+| Событие | Поля сверх общих | Когда |
+|---|---|---|
+| `CardChanged` | `Card`, `Desk` | автор положил, обновляет или пометил устаревшей |
+| `CardRemoved` | `Author`, `ValueType`, `Key`, `Desk` | автор ушёл |
+| `DeskReady` | `Desk` | стол изменился, ни одна карточка не обновляется |
+| `DeskQuiet` | — | ход кончился |
+| `SeatTaken` | `Seat`, `Mode`, `Desk` | исполнитель сел |
+| `SeatLeft` | `Seat` | исполнитель ушёл |
+| `ThinkingStarted` | `Seat`, `Thinking`, `Basis` | начал думать |
+| `ThinkingSuperseded` | `Seat`, `Thinking` | стол изменился под размышлением |
+| `Decided` | `Decision` | решение |
+| `ThinkingCompleted` | `Seat`, `Thinking`, `Emitted` | додумал; `Emitted = 0` — промолчал |
+| `ThinkingAbandoned` | `Seat`, `Thinking` | бросил сам или ушёл из-за стола |
+| `ThinkingFailed` | `Seat`, `Thinking`, `Error` | ошибка |
+
+## Применение
+
+```csharp
+await using var desk = new LiveDesk<Consultant>();
+
+// ИИ — реактивно
+await using var ai = desk.Attach(new AiConsultant(model), "ai");
+
+// Человек — сам по себе, рядом с ИИ: для него это подсказки
+await using var human = desk.Sit<Consultant, ConsultantStep>("operator");
+
+// Авторы карточек
+await using var chat = desk.Connect<Chat, Conversation>();
+await using var books = desk.Connect<Books, StageInstruction>();
+
+// Ход
+books.MarkUpdating();
+chat.Set(new Conversation("Сколько стоит авто?"));
+books.Set(new StageInstruction("Назови вилку цен."));
+
+await desk.QuietAsync(ct);
+
+// Человек решил, когда захотел
+await using (var thinking = await human.ThinkAsync())
+{
+    thinking.Decide(new Reply("От 10 млн. Какой город?"));
+}
+```
+
+Взаимодействие маманов — снаружи, подписчиком событий. Решение одного стола — карточка на другом:
+
+```csharp
+await using var reply = clientDesk.Connect<Consultant, Reply>();
+
+await foreach (var e in desk.EventsAsync(ct))
+{
+    // Клиенту уходит ответ оператора; решение ИИ — подсказка
+    if (e is Decided<Consultant, ConsultantStep> decided
+        && decided.Decision.Seat == "operator"
+        && decided.Decision.Value is Reply answer)
+    {
+        reply.Set(answer);
+    }
+}
+```
+
+## Проверено тестами
+
+`dotnet test` из корня; девять сценариев, 60 прогонов подряд и 60 по шесть параллельно — без падений.
+
+- реактивный исполнитель думает только на готовом столе;
+- изменение стола: сигнал, размышление брошено, решение заново на новом столе, несколько решений за раз;
+- у карточки один автор; ручка снята — карточка ушла, авторство свободно;
+- свободное место решает когда хочет, ход его не ждёт;
+- связка: решение оператора — карточка на столе клиента, решение ИИ — подсказка;
+- конец хода ждёт ответа реактивного места;
+- ошибка исполнителя — событием, ход кончается;
+- имя места уникально.
+
+## Открыто
+
+- Автор поставил `Updating` и пропал — ход не кончится никогда. Срок, `Stale` или забота автора.
+- Медленный подписчик копит события без границ.
+- Подписка `EventsAsync` начинается при вызове: не перечисленный результат копит события.
+- Поверхность публичного API в ControlBatyr — чтобы документация API генерировалась.
+- Как публиковать решения в чат необратимо — забота доставщика, снаружи.
