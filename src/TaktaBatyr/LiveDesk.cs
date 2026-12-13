@@ -56,7 +56,11 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
 
     private DateTimeOffset Now => _clock.GetUtcNow();
 
-    /// <summary>Подключить автора карточки. Карточка сразу на столе, пустая.</summary>
+    /// <summary>Подключить автора карточки.</summary>
+    /// <remarks>
+    /// Подключился — участвуешь: карточка сразу на столе, пустая и обновляется. Пока автор не сказал —
+    /// <see cref="CardHandle{T}.Set(T)"/>, в том числе <see langword="null"/>, — стол не готов.
+    /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// У карточки с этим типом и ключом уже есть автор.
     /// </exception>
@@ -74,8 +78,8 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
 
         var handle = new CardHandle<T>(this, typeof(TAuthor), key);
 
-        // Подключился — участвуешь: пустая карточка видна сразу
-        handle.Set(null);
+        // Автор ещё не сказал: стол не готов, ИИ не бежит отвечать на пустые карточки
+        handle.MarkUpdating();
 
         return handle;
     }
@@ -161,9 +165,9 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
         Enqueue(new PublishDecisionCommand(thinking, decided));
     }
 
-    internal void CompleteThinking(Guid thinking, int emitted)
+    internal void CompleteThinking(Guid thinking)
     {
-        TryEnqueue(new CompleteThinkingCommand(thinking, emitted));
+        TryEnqueue(new CompleteThinkingCommand(thinking));
     }
 
     internal void AbandonThinking(Guid thinking)
@@ -331,14 +335,14 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
         // Стол изменился под размышлениями — сигнал, а не отмена
         foreach (var thinking in _thinkings.Values)
         {
-            if (thinking.Superseded)
+            if (thinking.Superseded || thinking.Closed)
             {
                 continue;
             }
 
             thinking.Superseded = true;
             Publish(new ThinkingSuperseded<TRole>(desk.Version, Now, thinking.Seat.Name, thinking.Id));
-            _ = thinking.Signal.CancelAsync();
+            thinking.Signal();
         }
 
         if (!desk.IsReady)
@@ -378,13 +382,17 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
         }
 
         var version = _current.Version;
-        var abandoned = _thinkings.Values
-            .Where(thinking => thinking.Seat.Name == leave.Name)
-            .ToArray();
 
-        foreach (var thinking in abandoned)
+        // Недодуманное брошено. Источник отмены освободим, когда исполнитель сам закончит
+        foreach (var thinking in _thinkings.Values)
         {
-            _thinkings.Remove(thinking.Id);
+            if (thinking.Seat.Name != leave.Name || thinking.Closed)
+            {
+                continue;
+            }
+
+            thinking.Closed = true;
+            thinking.Signal();
             Publish(new ThinkingAbandoned<TRole>(version, Now, leave.Name, thinking.Id));
         }
 
@@ -419,55 +427,85 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
     private void ApplyPublishDecision(PublishDecisionCommand publish)
     {
         // Размышление брошено, место ушло — решение не публикуем
-        if (_thinkings.ContainsKey(publish.Thinking))
+        if (!_thinkings.TryGetValue(publish.Thinking, out var thinking) || thinking.Closed)
         {
-            Publish(publish.Decided(_current.Version, Now));
+            return;
         }
+
+        // Реактивное место отвечает только на текущий стол: решение со старого — опоздало.
+        // Порядок знает только читатель очереди, поэтому проверка здесь, а не у исполнителя.
+        if (thinking.Superseded && thinking.Seat.Mode == SeatMode.Reactive)
+        {
+            return;
+        }
+
+        thinking.Published++;
+        Publish(publish.Decided(_current.Version, Now));
     }
 
     private void ApplyCompleteThinking(CompleteThinkingCommand complete)
     {
-        if (_thinkings.Remove(complete.Thinking, out var thinking))
+        if (Finish(complete.Thinking) is not { } thinking)
         {
-            Publish(new ThinkingCompleted<TRole>(
-                _current.Version,
-                Now,
-                thinking.Seat.Name,
-                thinking.Id,
-                complete.Emitted));
+            return;
         }
+
+        Publish(new ThinkingCompleted<TRole>(
+            _current.Version,
+            Now,
+            thinking.Seat.Name,
+            thinking.Id,
+            thinking.Published));
     }
 
     private void ApplyAbandonThinking(AbandonThinkingCommand abandon)
     {
-        if (_thinkings.Remove(abandon.Thinking, out var thinking))
+        if (Finish(abandon.Thinking) is not { } thinking)
         {
-            Publish(new ThinkingAbandoned<TRole>(
-                _current.Version,
-                Now,
-                thinking.Seat.Name,
-                thinking.Id));
+            return;
         }
+
+        Publish(new ThinkingAbandoned<TRole>(
+            _current.Version,
+            Now,
+            thinking.Seat.Name,
+            thinking.Id));
     }
 
     private void ApplyFailThinking(FailThinkingCommand fail)
     {
-        if (_thinkings.Remove(fail.Thinking, out var thinking))
+        if (Finish(fail.Thinking) is not { } thinking)
         {
-            Publish(new ThinkingFailed<TRole>(
-                _current.Version,
-                Now,
-                thinking.Seat.Name,
-                thinking.Id,
-                fail.Error));
+            return;
         }
+
+        Publish(new ThinkingFailed<TRole>(
+            _current.Version,
+            Now,
+            thinking.Seat.Name,
+            thinking.Id,
+            fail.Error));
+    }
+
+    // Исполнитель закончил размышление: источник отмены больше не нужен.
+    // Вернёт null, если публиковать нечего: размышления нет или стол уже закрыл его (место ушло).
+    private OpenThinking? Finish(Guid id)
+    {
+        if (!_thinkings.Remove(id, out var thinking))
+        {
+            return null;
+        }
+
+        thinking.Release();
+
+        return thinking.Closed ? null : thinking;
     }
 
     private void UpdateQuiet()
     {
         var desk = _current;
         var quiet = desk.IsReady
-            && _thinkings.Count == 0
+            && _thinkings.Values.All(thinking => thinking.Closed)
             && _seats.Values.All(seat => !seat.OwesAnswer);
 
         // Ход кончился: стол стих или стих на новой версии
@@ -494,9 +532,11 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
 
     private void Shutdown()
     {
+        // Стол закрыт — сигнал всем, кто ещё думает. Источники отмены не освобождаем:
+        // исполнители могут ещё держать токен
         foreach (var thinking in _thinkings.Values)
         {
-            _ = thinking.Signal.CancelAsync();
+            thinking.Signal();
         }
 
         _thinkings.Clear();
@@ -546,15 +586,40 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
         public bool OwesAnswer { get; set; }
     }
 
-    private sealed class OpenThinking(Guid id, SeatState seat, CancellationTokenSource signal)
+    private sealed class OpenThinking(Guid id, SeatState seat, CancellationTokenSource source)
     {
+        private Task? _signalling;
+
         public Guid Id { get; } = id;
 
         public SeatState Seat { get; } = seat;
 
-        public CancellationTokenSource Signal { get; } = signal;
-
+        // Стол изменился после начала размышления
         public bool Superseded { get; set; }
+
+        // Стол закрыл размышление (место ушло); ждём, когда исполнитель закончит сам
+        public bool Closed { get; set; }
+
+        // Сколько решений опубликовано
+        public int Published { get; set; }
+
+        // Подать сигнал Superseded. Обработчики токена работают не на читателе очереди
+        public void Signal()
+        {
+            _signalling ??= source.CancelAsync();
+        }
+
+        // Освободить источник отмены — после того как сигнал доставлен
+        public void Release()
+        {
+            if (_signalling is { IsCompleted: false } signalling)
+            {
+                _ = signalling.ContinueWith(_ => source.Dispose(), TaskScheduler.Default);
+                return;
+            }
+
+            source.Dispose();
+        }
     }
 
     private abstract record Command;
@@ -585,9 +650,7 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
         Guid Thinking,
         Func<long, DateTimeOffset, DeskEvent<TRole>> Decided) : Command;
 
-    private sealed record CompleteThinkingCommand(
-        Guid Thinking,
-        int Emitted) : Command;
+    private sealed record CompleteThinkingCommand(Guid Thinking) : Command;
 
     private sealed record AbandonThinkingCommand(Guid Thinking) : Command;
 

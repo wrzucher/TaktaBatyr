@@ -146,29 +146,44 @@ internal sealed class ReactiveSeat<TRole, TDecision> : IAsyncDisposable
 
     private async Task RunAsync(Thinking<TRole, TDecision> thinking)
     {
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(
-            thinking.Superseded,
-            _stop.Token);
+        var abandoned = false;
+        Exception? failure = null;
 
-        try
+        // Связанный источник отпустить до конца размышления: стол освободит токен Superseded
+        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(thinking.Superseded, _stop.Token))
         {
-            var decisions = _executor.DecideAsync(thinking.Basis, thinking.Id, stop.Token);
-
-            await foreach (var decision in decisions.WithCancellation(stop.Token))
+            try
             {
-                thinking.Decide(decision);
-            }
+                var decisions = _executor.DecideAsync(thinking.Basis, thinking.Id, stop.Token);
 
-            await thinking.DisposeAsync();
+                await foreach (var decision in decisions.WithCancellation(stop.Token))
+                {
+                    // Опоздавшее решение после смены стола стол сам не опубликует
+                    thinking.Decide(decision);
+                }
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                abandoned = true;
+            }
+            catch (Exception error)
+            {
+                // Ошибка исполнителя уходит событием ThinkingFailed
+                failure = error;
+            }
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+
+        if (failure is not null)
+        {
+            thinking.Fail(failure);
+        }
+        else if (abandoned)
         {
             thinking.Abandon();
         }
-        catch (Exception error)
+        else
         {
-            // Ошибка исполнителя уходит событием ThinkingFailed
-            thinking.Fail(error);
+            await thinking.DisposeAsync();
         }
     }
 }

@@ -8,6 +8,7 @@ public enum SeatMode
     Free,
 
     /// <summary>Отвечает на каждое «стол готов». Ход ждёт его ответа.</summary>
+    /// <remarks>Стол изменился под размышлением — его решения уже не публикуются.</remarks>
     Reactive,
 }
 
@@ -94,8 +95,6 @@ public sealed class Thinking<TRole, TDecision> : IAsyncDisposable
 
     private int _ended;
 
-    private int _emitted;
-
     internal Thinking(
         LiveDesk<TRole> desk,
         string seat,
@@ -119,18 +118,23 @@ public sealed class Thinking<TRole, TDecision> : IAsyncDisposable
     /// <summary>Стол, на котором думаем.</summary>
     public Desk<TRole> Basis { get; }
 
-    /// <summary>Стол изменился после <see cref="Basis"/> или закрыт.</summary>
-    /// <remarks>Сигнал: бросать или дописать — решает исполнитель.</remarks>
+    /// <summary>Стол изменился после <see cref="Basis"/>, место ушло или стол закрыт.</summary>
+    /// <remarks>
+    /// Сигнал: бросать или дописать — решает исполнитель свободного места. Токен действителен до конца
+    /// размышления.
+    /// </remarks>
     public CancellationToken Superseded { get; }
 
     /// <summary>Решение на снимке <see cref="Basis"/>.</summary>
+    /// <remarks>
+    /// Публикует стол. Не опубликует, если место ушло или — у реактивного места — стол уже изменился.
+    /// </remarks>
     public Decision<TRole, TDecision> Decide(TDecision decision)
     {
         ArgumentNullException.ThrowIfNull(decision);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _ended) != 0, this);
 
         var result = new Decision<TRole, TDecision>(Guid.NewGuid(), Seat, Id, decision, Basis);
-        Interlocked.Increment(ref _emitted);
         _desk.PublishDecision(Id, (version, at) => new Decided<TRole, TDecision>(version, at, result));
 
         return result;
@@ -161,7 +165,7 @@ public sealed class Thinking<TRole, TDecision> : IAsyncDisposable
     {
         if (TryEnd())
         {
-            _desk.CompleteThinking(Id, Volatile.Read(ref _emitted));
+            _desk.CompleteThinking(Id);
         }
 
         return ValueTask.CompletedTask;

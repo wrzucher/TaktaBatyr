@@ -21,9 +21,9 @@ public sealed class LiveDeskTests
 
         var events = await log.UntilQuietAsync(desk, ct);
 
-        var started = events.OfType<ThinkingStarted<Consultant>>().ToArray();
-        Assert.NotEmpty(started);
-        Assert.All(started, thinking => Assert.True(thinking.Basis.IsReady));
+        // Пустые карточки после Connect не будят ИИ: одно размышление, на готовом столе
+        var started = Assert.Single(events.OfType<ThinkingStarted<Consultant>>());
+        Assert.True(started.Basis.IsReady);
 
         var decision = Assert.Single(Decisions(events));
         Assert.Equal("Назови вилку цен.", Assert.IsType<Reply>(decision.Value).Text);
@@ -47,7 +47,6 @@ public sealed class LiveDeskTests
         await using var log = new EventLog<Consultant>(desk, ct);
         await using var ai = desk.Attach(consultant, "ai");
         await using var chat = desk.Connect<Chat, Conversation>();
-        await log.UntilQuietAsync(desk, ct);
 
         chat.Set(new Conversation("Подумай подольше"));
         await consultant.SlowStarted.WaitAsync(ct);
@@ -61,6 +60,7 @@ public sealed class LiveDeskTests
 
         var decisions = Decisions(events);
         Assert.Equal(2, decisions.Length);
+        Assert.Equal(2, events.OfType<ThinkingCompleted<Consultant>>().Single().Emitted);
         Assert.IsType<Thought>(decisions[0].Value);
         Assert.Equal("hot_lead", Assert.IsType<Escalate>(decisions[1].Value).Code);
         Assert.All(
@@ -93,7 +93,8 @@ public sealed class LiveDeskTests
         Assert.Throws<ObjectDisposedException>(() => chat.Set(new Conversation("Ещё")));
 
         await using var other = desk.Connect<Books, Conversation>();
-        var events = await log.UntilQuietAsync(desk, ct);
+        var events = await log.UntilAsync(
+            e => e is CardChanged<Consultant> changed && changed.Card.Author == typeof(Books));
 
         Assert.Contains(
             events,
@@ -103,6 +104,86 @@ public sealed class LiveDeskTests
         Assert.NotNull(card);
         Assert.Equal(typeof(Books), card.Author);
         Assert.Null(card.Value);
+    }
+
+    [Fact]
+    public async Task Connect_DeskWaitsUntilEveryAuthorSpeaks()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var desk = new LiveDesk<Consultant>();
+        await using var log = new EventLog<Consultant>(desk, ct);
+        await using var ai = desk.Attach(new ScriptedConsultant(), "ai");
+        await using var chat = desk.Connect<Chat, Conversation>();
+        await using var books = desk.Connect<Books, StageInstruction>();
+
+        // Клиент сказал, книги ещё нет — стол не готов
+        chat.Set(new Conversation("Сколько стоит авто?"));
+        var said = await log.UntilAsync(
+            e => e is CardChanged<Consultant> { Card: Card<Conversation> { Value: not null } });
+
+        var changed = Assert.IsType<CardChanged<Consultant>>(said[^1]);
+        Assert.False(changed.Desk.IsReady);
+        Assert.Equal(CardState.Updating, changed.Desk.FindCard<StageInstruction>()?.State);
+
+        // Книгам нечего сказать — говорят явно: пусто
+        books.Set(null);
+        var events = await log.UntilQuietAsync(desk, ct);
+
+        var started = Assert.Single(events.OfType<ThinkingStarted<Consultant>>());
+        Assert.Null(started.Basis.Get<StageInstruction>());
+        Assert.DoesNotContain(said, e => e is ThinkingStarted<Consultant>);
+    }
+
+    [Fact]
+    public async Task ReactiveSeat_LateDecisionAfterDeskChange_IsNotPublished()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var desk = new LiveDesk<Consultant>();
+        await using var log = new EventLog<Consultant>(desk, ct);
+        await using var seat = desk.Sit<Consultant, ConsultantStep>("ai", SeatMode.Reactive);
+        await using var chat = desk.Connect<Chat, Conversation>();
+
+        chat.Set(new Conversation("Сколько стоит авто?"));
+        var thinking = await seat.ThinkAsync();
+
+        // Клиент передумал раньше, чем исполнитель отправил ответ
+        chat.Set(new Conversation("Позовите менеджера!"));
+        await log.UntilAsync(e => e is ThinkingSuperseded<Consultant>);
+
+        thinking.Decide(new Reply("От 10 млн."));
+        await thinking.DisposeAsync();
+
+        var events = await log.UntilAsync(e => e is ThinkingCompleted<Consultant>);
+
+        Assert.DoesNotContain(events, e => e is Decided<Consultant, ConsultantStep>);
+        Assert.Equal(0, events.OfType<ThinkingCompleted<Consultant>>().Single().Emitted);
+    }
+
+    [Fact]
+    public async Task FreeSeat_MayFinishThoughtAfterDeskChange()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var desk = new LiveDesk<Consultant>();
+        await using var log = new EventLog<Consultant>(desk, ct);
+        await using var human = desk.Sit<Consultant, ConsultantStep>("operator");
+        await using var chat = desk.Connect<Chat, Conversation>();
+
+        chat.Set(new Conversation("Сколько стоит авто?"));
+        var thinking = await human.ThinkAsync();
+
+        chat.Set(new Conversation("И какой цвет?"));
+        await log.UntilAsync(e => e is ThinkingSuperseded<Consultant>);
+
+        // Человек дописывает мысль: решение уходит со своим снимком стола
+        var decision = thinking.Decide(new Reply("От 10 млн."));
+        await thinking.DisposeAsync();
+
+        var events = await log.UntilAsync(e => e is ThinkingCompleted<Consultant>);
+
+        Assert.Contains(
+            events,
+            e => e is Decided<Consultant, ConsultantStep> decided && decided.Decision.Id == decision.Id);
+        Assert.Equal("Сколько стоит авто?", decision.Basis.Get<Conversation>()?.LastMessage);
     }
 
     [Fact]
@@ -177,6 +258,7 @@ public sealed class LiveDeskTests
         await using var desk = new LiveDesk<Consultant>();
         await using var ai = desk.Attach(new GatedConsultant(gate.Task), "ai");
         await using var chat = desk.Connect<Chat, Conversation>();
+        chat.Set(new Conversation("Привет!"));
 
         var quiet = desk.QuietAsync(ct);
         await Task.Delay(100, ct);
