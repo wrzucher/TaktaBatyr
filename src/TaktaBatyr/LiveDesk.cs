@@ -340,9 +340,10 @@ public sealed class LiveDesk<TRole> : ICardTable, IAsyncDisposable
                 continue;
             }
 
+            // Сначала сигнал, потом событие: кто увидел событие, тот видит и взведённый токен
             thinking.Superseded = true;
-            Publish(new ThinkingSuperseded<TRole>(desk.Version, Now, thinking.Seat.Name, thinking.Id));
             thinking.Signal();
+            Publish(new ThinkingSuperseded<TRole>(desk.Version, Now, thinking.Seat.Name, thinking.Id));
         }
 
         if (!desk.IsReady)

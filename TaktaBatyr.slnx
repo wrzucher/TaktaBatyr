@@ -3,4 +3,7 @@
     <Project Path="src/TaktaBatyr/TaktaBatyr.csproj" />
     <Project Path="src/TaktaBatyr.Tests/TaktaBatyr.Tests.csproj" />
   </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/TaktaBatyr.Samples/TaktaBatyr.Samples.csproj" />
+  </Folder>
 </Solution>
