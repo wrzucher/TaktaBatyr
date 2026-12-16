@@ -1,4 +1,5 @@
 <Solution>
+  <Project Path="src/TaktaBatyr.Abstractions/TaktaBatyr.Abstractions.csproj" />
   <Project Path="src/TaktaBatyr/TaktaBatyr.csproj" />
   <Project Path="samples/Decisions/Decisions.csproj" />
   <Project Path="tests/TaktaBatyr.Tests/TaktaBatyr.Tests.csproj" />
