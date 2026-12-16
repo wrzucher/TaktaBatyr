@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <FocusBatyrProject Condition="'$(FocusBatyrProject)' == ''">../../../FocusBatyr/src/FocusBatyr/FocusBatyr.csproj</FocusBatyrProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(FocusBatyrProject)" />
+  </ItemGroup>
+</Project>
