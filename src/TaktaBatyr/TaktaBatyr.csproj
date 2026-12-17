@@ -1,8 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <FocusBatyrProject Condition="'$(FocusBatyrProject)' == ''">../../../FocusBatyr/src/FocusBatyr/FocusBatyr.csproj</FocusBatyrProject>
+    <Description>Typed AI decisions over FocusBatyr views with constrained choices and attempt events.</Description>
+    <FocusBatyrProject Condition="'$(FocusBatyrProject)' == '' and Exists('../../../FocusBatyr/src/FocusBatyr/FocusBatyr.csproj')">../../../FocusBatyr/src/FocusBatyr/FocusBatyr.csproj</FocusBatyrProject>
+    <UseLocalFocusBatyr Condition="'$(UseLocalFocusBatyr)' == '' and '$(FocusBatyrProject)' != ''">true</UseLocalFocusBatyr>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="$(FocusBatyrProject)" />
+    <ProjectReference Include="$(FocusBatyrProject)" Condition="'$(UseLocalFocusBatyr)' == 'true'" />
+    <PackageReference Include="FocusBatyr" Condition="'$(UseLocalFocusBatyr)' != 'true'" />
   </ItemGroup>
 </Project>

@@ -1,1 +1,5 @@
-<Project Sdk="Microsoft.NET.Sdk" />
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Minimal asynchronous specialist contract for typed requests and results.</Description>
+  </PropertyGroup>
+</Project>

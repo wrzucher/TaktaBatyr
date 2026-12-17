@@ -5,5 +5,15 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Authors>Wrzucher</Authors>
+    <RepositoryUrl>https://github.com/wrzucher/TaktaBatyr</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)docs/technical/packages.md"
+          Pack="true"
+          PackagePath="README.md" />
+  </ItemGroup>
 </Project>

@@ -67,10 +67,10 @@ FocusBatyr сохраняет причину ошибки исполнителя
 
 ## Как проверить
 
-Нужны .NET 10 и соседняя рабочая копия FocusBatyr с API ветки
-`codex/decision-desk` (проверено с `8be5af9`). Путь к проекту по умолчанию
-`../FocusBatyr/src/FocusBatyr/FocusBatyr.csproj` от корня репозитория.
-Другой путь можно передать переменной среды `FocusBatyrProject`.
+Нужен .NET 10. Сборка использует пакет FocusBatyr из NuGet. При наличии
+`../FocusBatyr/src/FocusBatyr/FocusBatyr.csproj` рядом с репозиторием локальная
+сборка предпочитает этот проект. Другой путь можно передать через `FocusBatyrProject`.
+Для проверки пакетной сборки задайте `-p:UseLocalFocusBatyr=false`.
 
 ```powershell
 dotnet test
